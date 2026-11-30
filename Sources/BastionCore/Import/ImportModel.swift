@@ -143,3 +143,31 @@ public enum ImportSortMode: String, Codable, Sendable, CaseIterable, Identifiabl
         }
     }
 }
+
+public extension Sequence where Element == ImportCandidate {
+    /// Sort candidates consistently across `ImportEngine` and the onboarding UI.
+    func sorted(by mode: ImportSortMode) -> [ImportCandidate] {
+        sorted { lhs, rhs in
+            switch mode {
+            case .recent:
+                let lk = lhs.lastSeen ?? .distantPast
+                let rk = rhs.lastSeen ?? .distantPast
+                if lk != rk { return lk > rk }
+                if lhs.invocationCount != rhs.invocationCount {
+                    return lhs.invocationCount > rhs.invocationCount
+                }
+                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
+            case .mostUsed:
+                if lhs.invocationCount != rhs.invocationCount {
+                    return lhs.invocationCount > rhs.invocationCount
+                }
+                let lk = lhs.lastSeen ?? .distantPast
+                let rk = rhs.lastSeen ?? .distantPast
+                if lk != rk { return lk > rk }
+                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
+            case .alphabetical:
+                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
+            }
+        }
+    }
+}

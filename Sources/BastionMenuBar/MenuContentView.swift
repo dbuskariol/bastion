@@ -2,15 +2,7 @@ import SwiftUI
 import BastionCore
 import BastionIdentifiers
 
-/// The main popover content. Vigil's `MenuContentView` shape adapted to
-/// Bastion's host-list use case.
-///
-/// Per dual-model consensus, the root `VStack` carries
-/// `.id(coordinator.menuRevision)` so any registry mutation (add /
-/// edit / delete / import) forces SwiftUI to discard this subtree and
-/// mount a fresh one. That bypasses the macOS 13 MenuBarExtra(.window)
-/// hosting-view cache that otherwise leaves the popover showing stale
-/// state until the app is restarted.
+/// Main popover content for the menu-bar status item.
 struct MenuContentView: View {
     @EnvironmentObject var coordinator: AppCoordinator
     @EnvironmentObject var updateController: UpdateController
@@ -53,10 +45,6 @@ struct MenuContentView: View {
             footer
         }
         .frame(width: 380)
-        .onAppear {
-            coordinator.popoverDidOpen()
-        }
-        .onDisappear { coordinator.popoverDidClose() }
         .sheet(isPresented: $coordinator.fidoMigrationDialogPresented) {
             FidoMigrationSheet(
                 candidates: coordinator.fidoMigrationCandidates,
@@ -96,6 +84,7 @@ struct MenuContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Dismiss error")
                 .help("Dismiss")
             }
             .padding(.horizontal, 10)
@@ -161,7 +150,9 @@ struct MenuContentView: View {
                 Image(systemName: "plus.circle")
             }
             .buttonStyle(.borderless)
-            .help("Add host")
+            .accessibilityLabel("Add host")
+            .help("Add host (⌘N)")
+            .keyboardShortcut("n", modifiers: .command)
         }
         .padding(10)
     }
@@ -247,7 +238,6 @@ struct MenuContentView: View {
                         HostDetailCard(
                             host: host,
                             onDisconnect: { coordinator.disconnectMaster(host.alias) },
-                            onCopyCommand: { coordinator.copyConnectCommand(host.alias) },
                             onConnect: { coordinator.connect(host.alias) },
                             onEdit: { openEditor(for: host.alias) },
                             onDelete: { coordinator.deleteHost(host.alias) },
@@ -312,7 +302,9 @@ struct MenuContentView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.plain)
-            .help("Refresh status")
+            .accessibilityLabel("Refresh status")
+            .help("Refresh status (⌘R)")
+            .keyboardShortcut("r", modifiers: .command)
             .disabled(coordinator.isRefreshing)
 
             // Re-open the onboarding / setup window.
@@ -322,21 +314,20 @@ struct MenuContentView: View {
                 Image(systemName: "gearshape")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Open setup")
             .help("Re-run setup")
 
             // Copy diagnostics — same output as `bastion config doctor`.
-            // Useful for bug reports / support.
             Button {
                 coordinator.copyDiagnostics()
             } label: {
                 Image(systemName: "doc.on.clipboard")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Copy diagnostics")
             .help("Copy diagnostics to clipboard")
 
-            // Check for updates (Sparkle). Disabled when not configured
-            // (debug builds without the appcast URL) or when Sparkle
-            // says it's busy.
+            // Check for updates (Sparkle).
             Button {
                 if updateController.isConfigured {
                     updateController.checkForUpdates()
@@ -345,6 +336,7 @@ struct MenuContentView: View {
                 Image(systemName: "arrow.down.circle")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Check for updates")
             .help(updateController.isConfigured
                   ? "Check for updates"
                   : "Auto-updates are configured in signed release builds only")
@@ -355,6 +347,7 @@ struct MenuContentView: View {
                 Image(systemName: "power")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Quit Bastion")
             .help("Quit Bastion (active master sockets keep running until ControlPersist expires)")
             .keyboardShortcut("q")
         }
@@ -367,11 +360,8 @@ struct MenuContentView: View {
     private var terminalPicker: some View {
         Menu {
             Picker("Terminal", selection: terminalBinding) {
-                ForEach(TerminalID.allCases, id: \.self) { id in
-                    let snapshot = coordinator.detector.snapshot(for: id)
-                    if snapshot.installed {
-                        Text(id.displayName).tag(Optional(id))
-                    }
+                ForEach(coordinator.installedTerminals, id: \.id) { snapshot in
+                    Text(snapshot.id.displayName).tag(Optional(snapshot.id))
                 }
             }
             .pickerStyle(.inline)

@@ -49,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var labelHostingView: NSHostingView<MenuBarLabelBadge>!
-    private var outsideClickMonitor: Any?
     private var preferredContentSizeObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {

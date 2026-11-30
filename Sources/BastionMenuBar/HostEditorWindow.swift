@@ -28,12 +28,7 @@ private struct HostEditorWindowContent: View {
             coordinator: coordinator,
             draft: $state.draft,
             originalAlias: state.originalAlias,
-            onSaved: {
-                state.isReady = false
-                ActivationPolicyManager.shared.closeWindow(identifierPrefix: "bastion.host-editor")
-            },
             onCancel: {
-                state.isReady = false
                 ActivationPolicyManager.shared.closeWindow(identifierPrefix: "bastion.host-editor")
             }
         )

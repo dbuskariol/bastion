@@ -27,7 +27,6 @@ struct HostEditorView: View {
     @State private var renameWarning: String?
     @State private var savedAt: Date? = nil
     let originalAlias: String?
-    let onSaved: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
@@ -44,9 +43,9 @@ struct HostEditorView: View {
             .padding(.horizontal, 14).padding(.top, 8)
             Group {
                 switch tab {
-                case .basic:    BasicTab(draft: $draft, coordinator: coordinator)
+                case .basic:    BasicTab(draft: $draft)
                 case .advanced: AdvancedTab(draft: $draft)
-                case .raw:      RawTab(draft: $draft, validationMessage: $validationMessage)
+                case .raw:      RawTab(draft: $draft)
                 }
             }
             .padding(14)
@@ -77,9 +76,10 @@ struct HostEditorView: View {
                 .font(.headline)
             Spacer()
             Button(savedAt == nil ? "Cancel" : "Done", action: onCancel)
-                .keyboardShortcut(.escape)
+                .keyboardShortcut(.cancelAction)
             Button("Save", action: save)
-                .keyboardShortcut(.return)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(isSaving || !Alias.isValid(draft.alias) || draft.hostname.isEmpty)
         }
         .padding(14)
@@ -149,9 +149,9 @@ struct HostEditorView: View {
 
 struct BasicTab: View {
     @Binding var draft: ManagedHost
-    @ObservedObject var coordinator: AppCoordinator
     @State private var newIdentityPath: String = ""
     @State private var fidoAutoUpgradeNotice: String? = nil
+    @State private var allDiscoveredKeys: [SSHKeyDiscovery.Candidate] = []
 
     var body: some View {
         ScrollView {
@@ -199,6 +199,9 @@ struct BasicTab: View {
                 fidoAutoUpgradeNotice = "Auto-set ControlMaster=On (was \(previous.displayName)) — FIDO hosts need a persistent master."
             }
         }
+        .task {
+            allDiscoveredKeys = SSHKeyDiscovery().discover()
+        }
     }
 
     @ViewBuilder
@@ -216,6 +219,7 @@ struct BasicTab: View {
                         Image(systemName: "minus.circle.fill")
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Remove \(path)")
                 }
             }
             HStack {
@@ -248,6 +252,7 @@ struct BasicTab: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .accessibilityLabel("Pick key from ~/.ssh")
                     .help("Pick from ~/.ssh/")
                 }
             }
@@ -255,7 +260,7 @@ struct BasicTab: View {
     }
 
     private var discoveredKeys: [SSHKeyDiscovery.Candidate] {
-        SSHKeyDiscovery().discover().filter { candidate in
+        allDiscoveredKeys.filter { candidate in
             !draft.identityFiles.contains(candidate.path)
         }
     }
@@ -407,7 +412,6 @@ struct AdvancedTab: View {
 
 struct RawTab: View {
     @Binding var draft: ManagedHost
-    @Binding var validationMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

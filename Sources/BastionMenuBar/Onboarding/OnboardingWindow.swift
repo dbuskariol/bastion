@@ -123,7 +123,7 @@ struct OnboardingWindow: View {
         case .moveToApplications:   MoveScreen(model: model)
         case .chooseTerminal:       TerminalScreen(model: model, coordinator: coordinator)
         case .importHosts:          ImportScreen(model: model)
-        case .sshConfigIntegration: SSHConfigScreen(model: model, coordinator: coordinator)
+        case .sshConfigIntegration: SSHConfigScreen(model: model)
         case .controlMasterDefault: ControlMasterScreen(model: model)
         case .openAtLogin:          LoginItemScreen(model: model, loginItem: loginItem)
         case .notifications:        NotificationsScreen(model: model, notifications: notifications)
@@ -146,17 +146,22 @@ struct OnboardingWindow: View {
             }
             switch model.step {
             case .welcome:
-                Button("Get started") { model.next() }.buttonStyle(.borderedProminent)
+                Button("Get started") { model.next() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             case .done:
                 Button("Open Bastion") {
                     applyAll()
                     onDismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             case .sshConfigIntegration:
                 Button("Apply Include") { applyInclude() }
                     .buttonStyle(.bordered)
-                Button("Next") { model.next() }.buttonStyle(.borderedProminent)
+                Button("Next") { model.next() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             case .importHosts:
                 Button("Skip") { model.next() }
                 Button("Import \(model.importSelections.count) host\(model.importSelections.count == 1 ? "" : "s")") {
@@ -164,8 +169,11 @@ struct OnboardingWindow: View {
                     model.next()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             default:
-                Button("Next") { model.next() }.buttonStyle(.borderedProminent)
+                Button("Next") { model.next() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(14)

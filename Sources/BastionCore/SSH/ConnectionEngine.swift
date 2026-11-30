@@ -435,11 +435,7 @@ public final class ConnectionEngine: @unchecked Sendable {
         let sshVersion = await sshBinaryVersion()
         let iCloudSuspected = HostFingerprint.suspectsSync(fileManager: .default)
 
-        var snapshots: [HostSnapshot] = []
-        for host in registry.hosts {
-            let snapshot = await snapshotForHost(host)
-            snapshots.append(snapshot)
-        }
+        let snapshots = await snapshotHosts(registry.hosts, maxConcurrency: 8)
         return StatusReport(
             appVersion: appVersion,
             sshBinaryVersion: sshVersion,
@@ -452,6 +448,31 @@ public final class ConnectionEngine: @unchecked Sendable {
             iCloudSyncSuspected: iCloudSuspected,
             generatedAt: Date()
         )
+    }
+
+    private func snapshotHosts(_ hosts: [ManagedHost], maxConcurrency: Int) async -> [HostSnapshot] {
+        guard !hosts.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, hosts.count))
+        return await withTaskGroup(of: (Int, HostSnapshot).self) { group in
+            var nextIndex = 0
+            for _ in 0..<limit {
+                let idx = nextIndex
+                let host = hosts[idx]
+                nextIndex += 1
+                group.addTask { (idx, await self.snapshotForHost(host)) }
+            }
+            var results = Array<HostSnapshot?>(repeating: nil, count: hosts.count)
+            while let (idx, snap) = await group.next() {
+                results[idx] = snap
+                if nextIndex < hosts.count {
+                    let next = nextIndex
+                    let host = hosts[next]
+                    nextIndex += 1
+                    group.addTask { (next, await self.snapshotForHost(host)) }
+                }
+            }
+            return results.compactMap { $0 }
+        }
     }
 
     private func snapshotForHost(_ host: ManagedHost) async -> HostSnapshot {

@@ -80,23 +80,26 @@ struct TerminalScreen: View {
     @ObservedObject var coordinator: AppCoordinator
 
     var body: some View {
+        let installed = coordinator.installedTerminals
         VStack(alignment: .leading, spacing: 14) {
             Label("Choose your default terminal", systemImage: "macwindow")
                 .font(.system(size: 14, weight: .semibold))
             Text("""
             Connect from Bastion's menu bar opens the terminal you pick here. We've detected \
-            \(installedCount()) installed terminal\(installedCount() == 1 ? "" : "s").
+            \(installed.count) installed terminal\(installed.count == 1 ? "" : "s").
             """)
             .font(.caption).foregroundStyle(.secondary)
 
             VStack(spacing: 4) {
-                ForEach(TerminalID.allCases, id: \.self) { id in
-                    let snapshot = coordinator.detector.snapshot(for: id)
-                    if snapshot.installed {
+                ForEach(installed, id: \.id) { snapshot in
+                    let isSelected = snapshot.id == model.selectedTerminal
+                    Button {
+                        model.selectedTerminal = snapshot.id
+                    } label: {
                         HStack {
-                            Image(systemName: id == model.selectedTerminal ? "largecircle.fill.circle" : "circle")
+                            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
                                 .foregroundStyle(.tint)
-                            Text(id.displayName)
+                            Text(snapshot.id.displayName)
                             Spacer()
                             if let p = snapshot.appPath ?? snapshot.cliPath {
                                 Text(p)
@@ -108,11 +111,12 @@ struct TerminalScreen: View {
                         }
                         .padding(.vertical, 6)
                         .padding(.horizontal, 8)
-                        .background(id == model.selectedTerminal ? Color.accentColor.opacity(0.1) : Color.clear,
+                        .background(isSelected ? Color.accentColor.opacity(0.1) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 4))
                         .contentShape(Rectangle())
-                        .onTapGesture { model.selectedTerminal = id }
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             if let suggested = coordinator.detector.suggestedDefault(),
@@ -121,10 +125,6 @@ struct TerminalScreen: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-    }
-
-    private func installedCount() -> Int {
-        TerminalID.allCases.filter { coordinator.detector.snapshot(for: $0).installed }.count
     }
 }
 
@@ -200,36 +200,7 @@ struct ImportScreen: View {
                     || (candidate.user?.lowercased().contains(trimmed) ?? false)
             }
         }
-        return sortCandidates(filtered)
-    }
-
-    private func sortCandidates(_ candidates: [ImportCandidate]) -> [ImportCandidate] {
-        switch model.importSortMode {
-        case .recent:
-            return candidates.sorted { lhs, rhs in
-                let lk = lhs.lastSeen ?? .distantPast
-                let rk = rhs.lastSeen ?? .distantPast
-                if lk != rk { return lk > rk }
-                if lhs.invocationCount != rhs.invocationCount {
-                    return lhs.invocationCount > rhs.invocationCount
-                }
-                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
-            }
-        case .mostUsed:
-            return candidates.sorted { lhs, rhs in
-                if lhs.invocationCount != rhs.invocationCount {
-                    return lhs.invocationCount > rhs.invocationCount
-                }
-                let lk = lhs.lastSeen ?? .distantPast
-                let rk = rhs.lastSeen ?? .distantPast
-                if lk != rk { return lk > rk }
-                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
-            }
-        case .alphabetical:
-            return candidates.sorted {
-                $0.suggestedAlias.lowercased() < $1.suggestedAlias.lowercased()
-            }
-        }
+        return filtered.sorted(by: model.importSortMode)
     }
 }
 
@@ -238,28 +209,31 @@ struct ImportRow: View {
     @Binding var selections: Set<ParsedConnection.DedupKey>
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                .foregroundStyle(isChecked ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                .onTapGesture { toggle() }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(candidate.suggestedAlias)
-                    .font(.system(size: 12, weight: .semibold))
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(isChecked ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(candidate.suggestedAlias)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if candidate.alreadyManaged {
+                    Text("MANAGED")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer()
-            if candidate.alreadyManaged {
-                Text("MANAGED")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 8)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 8)
-        .contentShape(Rectangle())
-        .onTapGesture { toggle() }
+        .buttonStyle(.plain)
+        .disabled(candidate.alreadyManaged)
+        .accessibilityValue(candidate.alreadyManaged ? "Already managed" : (isChecked ? "Selected" : "Not selected"))
     }
 
     private var isChecked: Bool { selections.contains(candidate.id) }
@@ -269,16 +243,14 @@ struct ImportRow: View {
         else { selections.insert(candidate.id) }
     }
     private var subtitle: String {
-        let userPart = candidate.user.map { "\($0)@" } ?? ""
-        let portPart = candidate.port != 22 ? ":\(candidate.port)" : ""
+        let endpoint = BastionCore.formatEndpoint(user: candidate.user, hostname: candidate.hostname, port: candidate.port)
         let sourcesStr = candidate.sources.map { $0.displayName }.sorted().joined(separator: ", ")
-        return "\(userPart)\(candidate.hostname)\(portPart) · \(sourcesStr) × \(candidate.invocationCount)"
+        return "\(endpoint) · \(sourcesStr) × \(candidate.invocationCount)"
     }
 }
 
 struct SSHConfigScreen: View {
     @ObservedObject var model: OnboardingModel
-    @ObservedObject var coordinator: AppCoordinator
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
