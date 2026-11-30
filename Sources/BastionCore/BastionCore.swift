@@ -6,4 +6,11 @@ import Foundation
 
 public enum BastionCore {
     public static let schemaVersion = 1
+
+    /// Canonical `user@hostname:port` display string (omitting `:22`).
+    public static func formatEndpoint(user: String?, hostname: String, port: Int = 22) -> String {
+        let userPart = user.map { "\($0)@" } ?? ""
+        let portPart = port != 22 ? ":\(port)" : ""
+        return "\(userPart)\(hostname)\(portPart)"
+    }
 }

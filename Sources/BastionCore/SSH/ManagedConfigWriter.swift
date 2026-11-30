@@ -278,7 +278,7 @@ public struct ManagedConfigWriter {
     /// We only compare loosely: integer == integer, suffix forms agree.
     private func canonicalisePersist(_ value: String) -> String {
         let lower = value.lowercased()
-        if lower == "yes" || lower == "no" { return lower == "yes" ? "0" : "0" }
+        if lower == "yes" || lower == "no" { return "0" }
         if lower.hasSuffix("h"), let n = Int(lower.dropLast()) { return "\(n * 3600)" }
         if lower.hasSuffix("m"), let n = Int(lower.dropLast()) { return "\(n * 60)" }
         if lower.hasSuffix("s"), let n = Int(lower.dropLast()) { return "\(n)" }

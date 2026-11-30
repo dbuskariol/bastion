@@ -19,9 +19,8 @@ func runList(_ args: [String]) async throws -> Int32 {
     }
     let sorted = registry.hosts.sorted { $0.alias.lowercased() < $1.alias.lowercased() }
     for host in sorted {
-        let userPart = host.user.map { "\($0)@" } ?? ""
-        let portPart = host.port != 22 ? ":\(host.port)" : ""
-        print("\(host.alias.padding(toLength: 24, withPad: " ", startingAt: 0)) \(userPart)\(host.hostname)\(portPart)")
+        let endpoint = BastionCore.formatEndpoint(user: host.user, hostname: host.hostname, port: host.port)
+        print("\(host.alias.padding(toLength: 24, withPad: " ", startingAt: 0)) \(endpoint)")
     }
     return 0
 }
@@ -212,7 +211,7 @@ func runTerminal(_ args: [String]) async throws -> Int32 {
     case "list":
         let snapshots = detector.snapshots()
         if flags.bool("json") { try printJSON(snapshots); return 0 }
-        let defaultPick = PreferencesStore.shared.defaultTerminal()
+        let defaultPick = PreferencesStore.shared.load().defaultTerminal
         for s in snapshots {
             let mark = s.installed ? "✓" : "·"
             let star = (s.id == defaultPick) ? " ★" : ""
@@ -231,7 +230,7 @@ func runTerminal(_ args: [String]) async throws -> Int32 {
             throw CLIError.invalidValue(flag: "<id>", value: raw,
                                         reason: "must be one of \(validIDs)")
         }
-        try PreferencesStore.shared.setDefaultTerminal(id)
+        try PreferencesStore.shared.update { $0.defaultTerminal = id }
         print("Default terminal set to \(id.displayName).")
         return 0
     default:
@@ -300,7 +299,6 @@ func runConfig(_ args: [String]) async throws -> Int32 {
         // rubber-duck N5: ship reversibility primitives alongside any
         // load-bearing format change.
         try ConnectionEngine().managedWriter.rollback()
-        let prev = Paths.managedConfigPrevFile
         let cur = Paths.managedConfigFile
         if FileManager.default.fileExists(atPath: cur.path) {
             print("Rolled \(cur.path) back to its previous contents.")
@@ -308,7 +306,6 @@ func runConfig(_ args: [String]) async throws -> Int32 {
             print("Removed \(cur.path) (no previous version to restore).")
         }
         print("Note: any masters established under the previous ControlPath are still alive but will not be reused by the rolled-back config. Use `bastion master stop <alias>` to retire them, or wait for ControlPersist to expire.")
-        _ = prev
         return 0
     default:
         throw CLIError.unknown(verb: "config \(sub)")
@@ -403,11 +400,10 @@ func runImport(_ args: [String]) async throws -> Int32 {
         } else {
             print("Found \(candidates.count) candidate(s):")
             for c in candidates.prefix(50) {
-                let userPart = c.user.map { "\($0)@" } ?? ""
-                let portPart = c.port != 22 ? ":\(c.port)" : ""
+                let endpoint = BastionCore.formatEndpoint(user: c.user, hostname: c.hostname, port: c.port)
                 let badge = c.alreadyManaged ? " (managed)" : ""
                 let sourcesStr = c.sources.map { $0.rawValue }.sorted().joined(separator: ",")
-                print("  \(c.suggestedAlias.padding(toLength: 24, withPad: " ", startingAt: 0))  \(userPart)\(c.hostname)\(portPart)  [\(sourcesStr) × \(c.invocationCount)]\(badge)")
+                print("  \(c.suggestedAlias.padding(toLength: 24, withPad: " ", startingAt: 0))  \(endpoint)  [\(sourcesStr) × \(c.invocationCount)]\(badge)")
             }
             if candidates.count > 50 {
                 print("  ... and \(candidates.count - 50) more (use --json for full list)")
@@ -470,36 +466,4 @@ func runUninstall(_ args: [String]) async throws -> Int32 {
     }
     print("Bastion uninstalled. Sentinel Include removed; bastion.conf deleted.")
     return 0
-}
-
-// MARK: - Stubs for components that land in later commits
-
-// (TerminalDetector replaced the stub in commit 7; the stub is gone.)
-
-/// Lazy stand-in for the per-process preferences file. Replaced fully in
-/// commit 8 with the SwiftUI menu app's preferences plumbing; CLI just
-/// needs to round-trip the default-terminal id.
-final class PreferencesStore: @unchecked Sendable {
-    static let shared = PreferencesStore()
-    private let file = Paths.preferencesFile
-    private struct Payload: Codable {
-        var schemaVersion: Int
-        var defaultTerminal: TerminalID?
-    }
-    func setDefaultTerminal(_ id: TerminalID) throws {
-        try Paths.ensureAppSupportDirectoryExists()
-        var payload = (try? load()) ?? Payload(schemaVersion: 1, defaultTerminal: nil)
-        payload.defaultTerminal = id
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(payload)
-        try data.write(to: file, options: .atomic)
-    }
-    func defaultTerminal() -> TerminalID? {
-        (try? load())?.defaultTerminal
-    }
-    private func load() throws -> Payload {
-        let data = try Data(contentsOf: file)
-        return try JSONDecoder().decode(Payload.self, from: data)
-    }
 }

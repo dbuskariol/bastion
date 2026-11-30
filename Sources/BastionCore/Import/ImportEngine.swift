@@ -110,30 +110,7 @@ public struct ImportEngine: Sendable {
             var c = candidate
             c.alreadyManaged = registryKeys.contains(candidate.id)
             return c
-        }.sorted { lhs, rhs in
-            switch sortMode {
-            case .recent:
-                // Most recent first; ties → most-used first → alias asc.
-                let lk = lhs.lastSeen ?? .distantPast
-                let rk = rhs.lastSeen ?? .distantPast
-                if lk != rk { return lk > rk }
-                if lhs.invocationCount != rhs.invocationCount {
-                    return lhs.invocationCount > rhs.invocationCount
-                }
-                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
-            case .mostUsed:
-                // Most-used first; ties → most-recent first → alias asc.
-                if lhs.invocationCount != rhs.invocationCount {
-                    return lhs.invocationCount > rhs.invocationCount
-                }
-                let lk = lhs.lastSeen ?? .distantPast
-                let rk = rhs.lastSeen ?? .distantPast
-                if lk != rk { return lk > rk }
-                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
-            case .alphabetical:
-                return lhs.suggestedAlias.lowercased() < rhs.suggestedAlias.lowercased()
-            }
-        }
+        }.sorted(by: sortMode)
     }
 
     /// Absorb a ParsedConnection into the aggregated map.
