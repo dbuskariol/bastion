@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import Combine
@@ -12,12 +13,10 @@ import BastionIdentifiers
 final class HostEditorState: ObservableObject {
     @Published var draft: ManagedHost = ManagedHost(alias: "new-host", hostname: "")
     @Published var originalAlias: String? = nil
-    @Published var isReady: Bool = false
 }
 
 /// Single source-of-truth observable state for the menu app. Polls
-/// `bastion status --json` via in-process ConnectionEngine; rolls up
-/// selective polling cadences per the rubber-duck pass.
+/// in-process `ConnectionEngine` on an adaptive cadence (5s open / 30s closed).
 @MainActor
 final class AppCoordinator: ObservableObject {
 
@@ -27,28 +26,26 @@ final class AppCoordinator: ObservableObject {
     @Published var isRefreshing: Bool = false
     @Published var lastError: String? = nil
 
-    /// Per dual-model consensus: bumped on every registry mutation
-    /// (add / update / delete / import). `MenuContentView` attaches
-    /// `.id(menuRevision)` to its root VStack so a registry change
-    /// forces SwiftUI to discard the cached subtree (and any stale
-    /// `MenuBarExtra(.window)` panel state) and mount fresh. NOT bumped
-    /// on `refreshNow` polling ticks — only on user-initiated mutations
-    /// — so scroll position and expanded-row state are preserved on
-    /// periodic refreshes.
-    @Published private(set) var menuRevision: Int = 0
-
-    /// Per dual-model consensus: bumped before every `refreshNow()`
-    /// invocation. Each Task captures the current generation; if a
-    /// newer refresh has started before this one finishes, the older
-    /// one's assignment to `self.status` is dropped. Fixes the race
-    /// where a polling refresh started just before a host-add finishes
-    /// after the save-triggered refresh and overwrites it.
-    private var refreshGeneration: Int = 0
-
-    /// Derived view-model the MenuBarExtra `label:` closure reads
-    /// instead of `coordinator.status` directly. Equatable so we can
-    /// guard re-publishes — most refreshes leave it unchanged.
+    /// Derived view-model the status-item badge reads instead of `status`
+    /// directly. Equatable so we only re-publish when the badge changes.
     @Published private(set) var menuBarBadge: MenuBarBadge = .empty
+
+    /// Cached installed terminals so the popover picker does not probe the
+    /// filesystem on every 5-second refresh.
+    @Published private(set) var installedTerminals: [TerminalSnapshot] = []
+
+    /// Per-host transient auth state for interactive (FIDO/SSO) bootstrap UX.
+    enum InteractiveAuthState: Equatable {
+        case notRequired
+        case authenticating(since: Date)
+        case ready
+        case failed(String)
+    }
+
+    @Published var interactiveAuthStates: [String: InteractiveAuthState] = [:]
+    @Published var orphansByAlias: [String: [OrphanReaper.Orphan]] = [:]
+    @Published var fidoMigrationCandidates: [HostSnapshot] = []
+    @Published var fidoMigrationDialogPresented: Bool = false
 
     let engine = ConnectionEngine()
     let detector: TerminalDetector
@@ -56,19 +53,21 @@ final class AppCoordinator: ObservableObject {
     let preferences = MenuBarPreferences()
     let editorState = HostEditorState()
 
+    /// Generation counter for `refreshNow()`. Stale in-flight snapshots drop
+    /// their assignment if a newer refresh has already started.
+    private var refreshGeneration: Int = 0
     private var refreshTask: Task<Void, Never>?
+    private var bootstrapTasks: [String: Task<Void, Never>] = [:]
     private var popoverIsOpen: Bool = false
     private var pathWatcher: PathChangeWatcher?
-    /// Track which hosts' masters are alive so we can detect transitions
-    /// (alive → dead) and emit notifications.
     private var lastAliveHosts: Set<String> = []
-    /// Per-host last-notification timestamps so we don't spam on flaps.
     private var notifiedAt: [String: Date] = [:]
 
     init() {
         self.detector = TerminalDetector(
             whichResolver: WhichResolver(pathResolver: engine.pathResolver)
         )
+        self.installedTerminals = detector.snapshots().filter(\.installed)
         self.defaultTerminal = preferences.defaultTerminal
             ?? detector.suggestedDefault()
         Task { await self.refreshNow() }
@@ -78,6 +77,7 @@ final class AppCoordinator: ObservableObject {
 
     deinit {
         refreshTask?.cancel()
+        for task in bootstrapTasks.values { task.cancel() }
     }
 
     private func startPathWatcher() {
@@ -101,18 +101,12 @@ final class AppCoordinator: ObservableObject {
 
     // MARK: - Polling
 
-    /// Per consensus + rubber-duck: selective cadence — up/establishing
-    /// hosts polled fast (5s open / 30s closed), down hosts slow (60s
-    /// open / 5min closed). We approximate by running one refresh per
-    /// loop iteration; the engine.snapshot internally only spawns
-    /// `ssh -O check` for hosts with ControlMaster enabled + usable
-    /// ControlPath. Concurrency cap (max 8 in flight) lives in the
-    /// snapshot method (TaskGroup with a semaphore).
     private func startPolling() {
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 let interval: TimeInterval = (self?.popoverIsOpen ?? false) ? 5 : 30
                 try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled else { break }
                 await self?.refreshNow()
             }
         }
@@ -120,8 +114,6 @@ final class AppCoordinator: ObservableObject {
 
     @discardableResult
     func refreshNow() async -> StatusReport {
-        // Race guard: capture our generation; drop our assignment if a
-        // newer refreshNow() has started.
         refreshGeneration += 1
         let myGen = refreshGeneration
 
@@ -129,8 +121,6 @@ final class AppCoordinator: ObservableObject {
         defer { isRefreshing = false }
         let report = await engine.snapshot(appVersion: BastionVersion.value)
 
-        // If a newer refresh started while we were snapshotting, drop
-        // our result so the newer (or in-flight) one wins.
         guard myGen == refreshGeneration else { return report }
 
         await detectAndNotifyTransitions(newReport: report)
@@ -139,52 +129,27 @@ final class AppCoordinator: ObservableObject {
             anyWarning: report.iCloudSyncSuspected || !report.includeInstalled
         )
         self.status = report
-        self.lastMessage = "Updated \(Self.timeFormatter.string(from: report.generatedAt))"
+        self.lastMessage = "Updated \(report.generatedAt.formatted(date: .omitted, time: .standard))"
         if newBadge != self.menuBarBadge {
             self.menuBarBadge = newBadge
         }
-        // `menuRevision` is still bumped on explicit mutations (upsert,
-        // delete, install-include, import) to give the popover a clean
-        // remount signal in those edge cases — but we no longer touch
-        // it during routine refreshes. With AppKit-level NSPopover +
-        // NSHostingController.preferredContentSize wiring (see
-        // `AppDelegate.setUpPopover`), the popover re-negotiates its
-        // size and observation chain on its own; the `.id(menuRevision)`
-        // remount workaround the SwiftUI MenuBarExtra(.window) needed
-        // is gone with the migration.
 
-        // Refresh orphan detection. Only scan for hosts whose master is
-        // NOT running — a running master means the `ssh -fNM` we'd
-        // otherwise flag is the legitimate alive master. Scan happens
-        // off the main actor (synchronous ps fork is ~5-20ms).
+        // Scan for orphaned `ssh -fNM` processes only for hosts whose master is
+        // not currently running, off the main actor.
         let aliasesNeedingScan = report.hosts
             .filter { $0.controlMaster.status != .running }
-            .map { $0.alias }
+            .map(\.alias)
         if !aliasesNeedingScan.isEmpty {
-            let scanned = await Task.detached { () -> [String: [OrphanReaper.Orphan]] in
-                var byAlias: [String: [OrphanReaper.Orphan]] = [:]
-                for alias in aliasesNeedingScan {
-                    let found = OrphanReaper.scan(forAlias: alias)
-                    if !found.isEmpty { byAlias[alias] = found }
-                }
-                return byAlias
-            }.value
+            let scanned = await Self.scanOrphans(forAliases: aliasesNeedingScan)
+            guard myGen == refreshGeneration else { return report }
             self.orphansByAlias = scanned
         } else {
             self.orphansByAlias = [:]
         }
 
-        // FIDO migration scan: hosts where requiresInteractiveAuth is
-        // true but the REGISTRY-level controlMaster is not .on. The
-        // predicate is registry-based (not effective-config based)
-        // because the effective config can be temporarily OK if a stale
-        // bastion.conf wasn't re-written yet — next save would erase
-        // the ControlMaster line and break FIDO connect. We catch the
-        // at-risk state, not just the actively-broken one.
+        // FIDO migration scan: flag hosts where requiresInteractiveAuth is true
+        // but registry-level controlMaster is not .on.
         if !fidoMigrationAcked {
-            // Cross-reference snapshot hosts with the underlying
-            // registry (which carries `controlMaster: ControlMasterChoice`
-            // — the snapshot only has the runtime ControlMasterState).
             let registry = (try? engine.loadRegistry())?.hosts ?? []
             let needsMigration = Set(
                 registry
@@ -203,9 +168,22 @@ final class AppCoordinator: ObservableObject {
         return report
     }
 
-    /// Apply the consensus fix to all flagged FIDO hosts in one go:
-    /// set ControlMaster=on, default ControlPersist if it was inherit.
-    /// Route through `upsertHost` so the validator and writer run.
+    private nonisolated static func scanOrphans(forAliases aliases: [String]) async -> [String: [OrphanReaper.Orphan]] {
+        var byAlias: [String: [OrphanReaper.Orphan]] = [:]
+        for alias in aliases {
+            if Task.isCancelled { break }
+            let found = OrphanReaper.scan(forAlias: alias)
+            if !found.isEmpty { byAlias[alias] = found }
+        }
+        return byAlias
+    }
+
+    // MARK: - FIDO migration & orphan cleanup
+
+    var fidoMigrationAcked: Bool {
+        FileManager.default.fileExists(atPath: Paths.fidoMigrationAckedMarker.path)
+    }
+
     func fidoMigrationFixAll() {
         Task {
             for candidate in fidoMigrationCandidates {
@@ -221,19 +199,14 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    /// Write the ack marker so we don't re-present the dialog. Per-host
-    /// editor warning still fires whenever the user opens that host.
     func ackFidoMigration() {
         try? Paths.ensureAppSupportDirectoryExists()
-        // Ensure migrations subdir exists.
         let dir = Paths.fidoMigrationAckedMarker.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? Data().write(to: Paths.fidoMigrationAckedMarker, options: .atomic)
         fidoMigrationDialogPresented = false
     }
 
-    /// User-initiated reap of orphaned `ssh -fNM <alias>` processes.
-    /// Surfaced via the "Clean up N orphans" button in HostDetailCard.
     func reapOrphans(for alias: String) {
         let orphans = orphansByAlias[alias] ?? []
         guard !orphans.isEmpty else { return }
@@ -250,21 +223,12 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - Coordinator-level mutation intents (dual-model fix)
-    //
-    // All view-driven registry mutations funnel through here so we can:
-    //   1. bump `menuRevision` (forces `.id(...)`-based remount of the
-    //      popover subtree — the deterministic kill for MenuBarExtra
-    //      panel-cache staleness),
-    //   2. centralise error surfacing into `lastError`,
-    //   3. always refreshNow after a mutation,
-    //   4. provide one diff-able log point for future bugs of this class.
+    // MARK: - Registry mutations
 
     @discardableResult
     func upsertHost(_ host: ManagedHost, skipIntegrationPass: Bool = false) async -> ManagedConfigWriteResult? {
         do {
             let result = try await engine.upsertHost(host, skipIntegrationPass: skipIntegrationPass)
-            menuRevision &+= 1
             await refreshNow()
             return result
         } catch {
@@ -274,35 +238,26 @@ final class AppCoordinator: ObservableObject {
     }
 
     func deleteHost(_ alias: String) {
+        cancelBootstrap(for: alias)
         Task {
-            // Optimistic UI: rebuild the StatusReport using its own
-            // initializer signature is brittle (every new field becomes
-            // a silent break). Mutate the field directly instead — it's
-            // a var on a struct, the struct lives in @Published var
-            // status, so direct mutation triggers objectWillChange.
             var pruned = status
             pruned.hosts.removeAll { $0.alias.lowercased() == alias.lowercased() }
             self.status = pruned
             interactiveAuthStates.removeValue(forKey: alias)
-            menuRevision &+= 1
             do {
                 try await engine.removeHost(alias)
                 await refreshNow()
             } catch {
                 lastError = "Delete failed for \(alias): \(error)"
-                // Re-fetch so the row reappears if delete actually failed.
                 await refreshNow()
             }
         }
     }
 
-    /// Inject the sentinel-guarded `Include` block into ~/.ssh/config
-    /// and refresh status so the header warning chip disappears.
     func installSSHConfigInclude() {
         Task {
             do {
                 _ = try engine.scanner.ensureIncludeInstalled()
-                menuRevision &+= 1
                 await refreshNow()
             } catch {
                 lastError = "Couldn't install Include: \(error)"
@@ -310,9 +265,6 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    /// Apply a batch of import candidates as managed hosts. Used by
-    /// onboarding's import step and by `bastion import --apply`. Skips
-    /// already-managed candidates by alias collision (case-insensitive).
     @discardableResult
     func applyImportCandidates(
         _ candidates: [ImportCandidate],
@@ -340,23 +292,15 @@ final class AppCoordinator: ObservableObject {
             }
         }
         if applied > 0 {
-            menuRevision &+= 1
             await refreshNow()
         }
         return (applied, skipped)
     }
 
-    /// Compare the new report against `lastAliveHosts` and dispatch
-    /// notifications for masters that flipped state — both alive → dead
-    /// (the FIDO touch the user paid for has expired and re-auth is
-    /// needed) and dead → alive (a previously-down host came back, e.g.
-    /// after a network blip OR after the user just FIDO'd via the
-    /// terminal). Coalesces with `notifiedAt` (60s debounce per alias)
-    /// so flapping doesn't spam Notification Centre and so the
-    /// explicit connect/unlock paths (which post their own richer
-    /// notifications) don't trigger a duplicate from the next poll.
+    // MARK: - Notifications
+
     private func detectAndNotifyTransitions(newReport: StatusReport) async {
-        let alive = Set(newReport.hosts.filter { $0.controlMaster.status == .running }.map { $0.alias })
+        let alive = Set(newReport.hosts.filter { $0.controlMaster.status == .running }.map(\.alias))
         defer { lastAliveHosts = alive }
         guard preferences.notifyOnMasterDrop else { return }
         let dropped = lastAliveHosts.subtracting(alive)
@@ -374,8 +318,6 @@ final class AppCoordinator: ObservableObject {
         for alias in connected {
             if let last = notifiedAt[alias], now.timeIntervalSince(last) < 60 { continue }
             notifiedAt[alias] = now
-            // Best-effort persist label so the notification matches
-            // what the user sees in the chip.
             let persistLabel: String = {
                 guard let snap = newReport.hosts.first(where: { $0.alias == alias }),
                       let persist = snap.controlMaster.persistSeconds, persist > 0 else {
@@ -394,30 +336,17 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.timeStyle = .medium
-        f.dateStyle = .none
-        return f
-    }()
-
-    // MARK: - Actions
+    // MARK: - Actions & Connect / Unlock
 
     func openHostEditor(for alias: String? = nil) {
-        if let alias {
-            let registry = (try? engine.loadRegistry()) ?? HostRegistry()
-            if let existing = registry.host(named: alias) {
-                editorState.draft = existing
-                editorState.originalAlias = existing.alias
-            } else {
-                editorState.draft = ManagedHost(alias: "new-host", hostname: "")
-                editorState.originalAlias = nil
-            }
+        if let alias,
+           let existing = ((try? engine.loadRegistry()) ?? HostRegistry()).host(named: alias) {
+            editorState.draft = existing
+            editorState.originalAlias = existing.alias
         } else {
             editorState.draft = ManagedHost(alias: "new-host", hostname: "")
             editorState.originalAlias = nil
         }
-        editorState.isReady = true
     }
 
     func setDefaultTerminal(_ id: TerminalID) {
@@ -425,52 +354,13 @@ final class AppCoordinator: ObservableObject {
         self.defaultTerminal = id
     }
 
-    /// Per-host auth state for interactive (FIDO/SSO) bootstrap UX.
-    /// `notRequired` for plain key-auth hosts.
-    enum InteractiveAuthState: Equatable {
-        case notRequired                        // not a FIDO host
-        case authenticating(since: Date)        // user is doing the FIDO dance
-        case ready                              // master alive, ready to multiplex
-        case failed(String)                     // timeout or error
-    }
-
-    @Published var interactiveAuthStates: [String: InteractiveAuthState] = [:]
-
-    /// Orphans detected per alias on the most recent scan. Refreshed by
-    /// `refreshNow()`. UI surfaces a "Clean up N orphans" chip in the
-    /// detail card when count > 0 AND master is not running for that
-    /// alias.
-    @Published var orphansByAlias: [String: [OrphanReaper.Orphan]] = [:]
-
-    /// Hosts surfaced in the one-time FIDO migration dialog: those
-    /// where `requiresInteractiveAuth==true` but ControlMaster isn't
-    /// effective (so connect would fail). Predicate is computed on
-    /// every snapshot; the dialog presents iff this is non-empty AND
-    /// the user hasn't already acked or fixed.
-    @Published var fidoMigrationCandidates: [HostSnapshot] = []
-    @Published var fidoMigrationDialogPresented: Bool = false
-
-    /// True once the acked marker file exists. Read fresh on every
-    /// refresh — file-truth, not @State cache — so dismissing/writing
-    /// the marker takes effect immediately on next render. Per
-    /// rubber-duck #11 to avoid the cache-bug class re-emerging on the
-    /// new dialog.
-    var fidoMigrationAcked: Bool {
-        FileManager.default.fileExists(atPath: Paths.fidoMigrationAckedMarker.path)
-    }
-
-    /// Derived auth state for the row chip. Combines the in-memory
-    /// transient state (`.authenticating`, `.failed`) with snapshot-
-    /// derived state (`.ready` when host requires FIDO AND master is
-    /// running). The `.ready` state is derived rather than stored so it
-    /// survives app restart for hosts whose master is still alive.
     func authState(for host: HostSnapshot) -> InteractiveAuthState {
         if let stored = interactiveAuthStates[host.alias] {
             switch stored {
             case .authenticating, .failed:
                 return stored
             case .notRequired, .ready:
-                break  // fall through to derived
+                break
             }
         }
         if host.requiresInteractiveAuth && host.controlMaster.status == .running {
@@ -480,56 +370,57 @@ final class AppCoordinator: ObservableObject {
     }
 
     func connect(_ alias: String, newWindow: Bool = false) {
-        Task {
-            await connectImpl(alias, newWindow: newWindow)
+        guard !isAuthenticating(alias) else { return }
+        bootstrapTasks[alias] = Task { [weak self] in
+            defer { self?.bootstrapTasks.removeValue(forKey: alias) }
+            await self?.connectImpl(alias, newWindow: newWindow)
         }
     }
 
-    private func connectImpl(_ alias: String, newWindow: Bool) async {
-        // Re-entrancy guard: if a previous connect is mid-flight for
-        // this alias (chip is .authenticating and the FIDO touch hasn't
-        // hit the 180s timeout yet), no-op. Prevents the two-orphaned-
-        // PIDs bug visible in the user's debug output.
+    func unlockMaster(_ alias: String) {
+        guard !isAuthenticating(alias) else { return }
+        interactiveAuthStates[alias] = .authenticating(since: Date())
+        bootstrapTasks[alias] = Task { [weak self] in
+            defer { self?.bootstrapTasks.removeValue(forKey: alias) }
+            await self?.unlockMasterImpl(alias)
+        }
+    }
+
+    private func isAuthenticating(_ alias: String) -> Bool {
         if case .authenticating(let since) = interactiveAuthStates[alias],
            Date().timeIntervalSince(since) < 180 {
-            return
+            return true
         }
+        return false
+    }
 
+    private func cancelBootstrap(for alias: String) {
+        bootstrapTasks.removeValue(forKey: alias)?.cancel()
+    }
+
+    private func connectImpl(_ alias: String, newWindow: Bool) async {
         guard let terminalID = defaultTerminal else {
-            lastError = "No default terminal set. Open Preferences to pick one."
+            lastError = "No default terminal set. Open Setup to pick one."
             return
         }
         let launcher = factory.launcher(for: terminalID)
         let env = engine.pathResolver.environment()
-
         let host = (try? engine.loadRegistry())?.host(named: alias)
 
-        // Pre-flight: resolve effective config with a 500ms timeout (so
-        // CanonicalizeHostname/Match-exec hangs can't lock the UI).
-        // This MUST come before the optimistic chip flip so we never
-        // briefly lie about state. The probe is local-only on a sane
-        // config — well under the 100ms human-perception threshold.
-        let preflight: EffectiveConfig? = await engine.reader
-            .effectiveConfigWithTimeout(forAlias: alias, timeout: 0.5)
-
-        if host?.requiresInteractiveAuth == true {
-            // FIDO host MUST have a master configured. The model-layer
-            // validator catches this at save time, but a pre-existing
-            // host with .inherit may have slipped through; we double-
-            // check at connect time.
-            if let pf = preflight,
-               !(pf.controlMasterEnabled && pf.usableControlPath != nil) {
-                interactiveAuthStates[alias] = .failed(
-                    "ControlMaster not configured for this FIDO host — open the editor and switch ControlMaster to On."
-                )
-                lastError = "FIDO host \(alias) needs ControlMaster=On. Open the editor."
-                return
-            }
+        // Pre-flight effective config with a 500ms timeout before flipping UI state.
+        let preflight = await engine.reader.effectiveConfigWithTimeout(forAlias: alias, timeout: 0.5)
+        if host?.requiresInteractiveAuth == true,
+           let pf = preflight,
+           !(pf.controlMasterEnabled && pf.usableControlPath != nil) {
+            interactiveAuthStates[alias] = .failed(
+                "ControlMaster not configured for this FIDO host — open the editor and switch ControlMaster to On."
+            )
+            lastError = "FIDO host \(alias) needs ControlMaster=On. Open the editor."
+            return
         }
 
         // Fast path 1: master already alive → multiplex into a shell.
-        let state = (try? await engine.checkMaster(alias))
-                    ?? ControlMasterState(status: .unknown)
+        let state = (try? await engine.checkMaster(alias)) ?? ControlMasterState(status: .unknown)
         if state.status == .running {
             if host?.requiresInteractiveAuth == true {
                 interactiveAuthStates[alias] = .ready
@@ -538,103 +429,30 @@ final class AppCoordinator: ObservableObject {
             return
         }
 
-        // Fast path 2: try BatchMode bootstrap. If cached creds in agent
-        // (1Password, ssh-agent, passkey) work, we authenticate silently
-        // and skip the FIDO touch entirely — matching `gh auth login`'s
-        // "try cached cred first" UX. Hard 2s timeout with subprocess
-        // kill protects against TCP slowness.
-        //
-        // For FIDO hosts: flip optimistic .authenticating only AFTER
-        // the BatchMode attempt — otherwise the chip flickers even when
-        // the silent path succeeds.
-        if state.enabled {
-            if let bg = await engine.establishBackgroundMasterWithTimeout(alias, timeout: 2.0),
-               bg.exitCode == 0 {
-                // Background master came up. Mark ready (if FIDO) and shell in.
-                if host?.requiresInteractiveAuth == true {
-                    interactiveAuthStates[alias] = .ready
-                }
-                launch(launcher: launcher, argv: ["ssh", alias], newWindow: newWindow, env: env)
-                await refreshNow()
-                return
-            }
-        }
-
-        // Bootstrap fallback paths.
-        if host?.requiresInteractiveAuth == true {
-            // FIDO bootstrap: launch foreground `ssh -fNM` for the
-            // FIDO touch, then poll for the master.
-            //
-            // Defensive mkdir: even though the writer creates this dir
-            // on every save, a host could have been added by a prior
-            // version, or the user could have deleted ~/.ssh/sockets
-            // manually. Without it, ssh succeeds at auth and then
-            // silently fails to bind the socket — visible to the user
-            // as a stuck "authenticating" chip until awaitMaster's
-            // 180s timeout.
-            try? Paths.ensureSocketsDirectoryExists()
-            interactiveAuthStates[alias] = .authenticating(since: Date())
-            launch(
-                launcher: launcher,
-                argv: ["ssh", "-fNM",
-                       "-o", "ServerAliveInterval=60",
-                       "-o", "ServerAliveCountMax=3",
-                       alias],
-                newWindow: false,
-                env: env
-            )
-            let outcome = await engine.awaitMaster(alias, timeout: 180)
-            switch outcome {
-            case .alive:
+        // Fast path 2: BatchMode bootstrap with hard 2s timeout.
+        if state.enabled,
+           let bg = await engine.establishBackgroundMasterWithTimeout(alias, timeout: 2.0),
+           bg.exitCode == 0 {
+            if host?.requiresInteractiveAuth == true {
                 interactiveAuthStates[alias] = .ready
-                // Mark this alias as just-notified so the next polling
-                // pass's dead→alive transition detection sees the 60s
-                // debounce and doesn't post a second, generic
-                // notification on top of this richer one.
-                notifiedAt[alias] = Date()
-                await NotificationDispatcher.shared.post(
-                    category: .masterReady,
-                    host: alias,
-                    body: "Authentication complete. Opening shell…"
-                )
-                launch(launcher: launcher, argv: ["ssh", alias], newWindow: true, env: env)
-                await refreshNow()
-            case .timeout:
-                interactiveAuthStates[alias] = .failed("Authentication didn't complete in 3 minutes.")
-                await NotificationDispatcher.shared.post(
-                    category: .masterDropped,
-                    host: alias,
-                    body: "Authentication timed out. Click Connect to retry."
-                )
-            case .staleAfterHeal(let socket):
-                interactiveAuthStates[alias] = .failed("Stale socket at \(socket) couldn't be cleared automatically. Try `ssh -O exit \(alias)` or remove the socket file manually.")
-            case .preflightFailed(let reason):
-                interactiveAuthStates[alias] = .failed("Master configuration broken: \(reason). Open the editor.")
             }
+            launch(launcher: launcher, argv: ["ssh", alias], newWindow: newWindow, env: env)
+            await refreshNow()
             return
         }
 
-        // Non-FIDO fallback: open the terminal so the user can handle
-        // any prompts visibly (password, passphrase, host-key trust).
+        if host?.requiresInteractiveAuth == true {
+            await bootstrapMasterInTerminal(
+                alias: alias,
+                launcher: launcher,
+                env: env,
+                openShellOnSuccess: true
+            )
+            return
+        }
+
+        // Non-FIDO fallback: open the terminal so prompts happen visibly.
         launch(launcher: launcher, argv: ["ssh", alias], newWindow: newWindow, env: env)
-    }
-
-    /// "Unlock for the day" — pre-warm the ControlMaster without
-    /// auto-opening a shell. The user clicks this once in the morning;
-    /// every subsequent Connect is instant for the rest of the
-    /// ControlPersist window.
-    func unlockMaster(_ alias: String) {
-        // Re-entrancy guard: same logic as connect.
-        if case .authenticating(let since) = interactiveAuthStates[alias],
-           Date().timeIntervalSince(since) < 180 {
-            return
-        }
-        // Optimistic flip — by the time we get here we've decided to do
-        // real work (no fast paths to short-circuit through).
-        interactiveAuthStates[alias] = .authenticating(since: Date())
-        Task {
-            await unlockMasterImpl(alias)
-        }
     }
 
     private func unlockMasterImpl(_ alias: String) async {
@@ -646,25 +464,32 @@ final class AppCoordinator: ObservableObject {
         let launcher = factory.launcher(for: terminalID)
         let env = engine.pathResolver.environment()
 
-        // Defensive mkdir before any ssh -fNM (same reason as connectImpl).
         try? Paths.ensureSocketsDirectoryExists()
 
-        // Try BatchMode fast-path first (cached creds via agent or
-        // passkey). Skip foreground launch if it succeeds.
         if let bg = await engine.establishBackgroundMasterWithTimeout(alias, timeout: 2.0),
            bg.exitCode == 0 {
-            interactiveAuthStates[alias] = .ready
-            let host = (try? engine.loadRegistry())?.host(named: alias)
-            let persistLabel = host.map { Self.formatPersist($0.controlPersist) } ?? "the persist window"
-            notifiedAt[alias] = Date()
-            await NotificationDispatcher.shared.post(
-                category: .masterReady, host: alias,
-                body: "Connects will be instant for \(persistLabel)."
-            )
-            await refreshNow()
+            await markMasterReadyAndNotify(alias: alias, openShell: nil)
             return
         }
 
+        await bootstrapMasterInTerminal(
+            alias: alias,
+            launcher: launcher,
+            env: env,
+            openShellOnSuccess: false
+        )
+    }
+
+    /// Shared foreground `ssh -fNM` bootstrap + `awaitMaster` polling for both
+    /// `connect` (FIDO hosts) and `unlockMaster`.
+    private func bootstrapMasterInTerminal(
+        alias: String,
+        launcher: TerminalLauncher,
+        env: [String: String],
+        openShellOnSuccess: Bool
+    ) async {
+        try? Paths.ensureSocketsDirectoryExists()
+        interactiveAuthStates[alias] = .authenticating(since: Date())
         launch(
             launcher: launcher,
             argv: ["ssh", "-fNM",
@@ -675,28 +500,48 @@ final class AppCoordinator: ObservableObject {
             env: env
         )
         let outcome = await engine.awaitMaster(alias, timeout: 180)
+        guard !Task.isCancelled else { return }
+
         switch outcome {
         case .alive:
-            interactiveAuthStates[alias] = .ready
-            let host = (try? engine.loadRegistry())?.host(named: alias)
-            let persistLabel = host.map { Self.formatPersist($0.controlPersist) } ?? "the persist window"
-            notifiedAt[alias] = Date()
-            await NotificationDispatcher.shared.post(
-                category: .masterReady, host: alias,
-                body: "Connects will be instant for \(persistLabel)."
-            )
-            await refreshNow()
+            let shellLaunch: (() -> Void)? = openShellOnSuccess
+                ? { [self] in self.launch(launcher: launcher, argv: ["ssh", alias], newWindow: true, env: env) }
+                : nil
+            await markMasterReadyAndNotify(alias: alias, openShell: shellLaunch)
         case .timeout:
-            interactiveAuthStates[alias] = .failed("Auth didn't complete in 3 minutes.")
+            interactiveAuthStates[alias] = .failed("Authentication didn't complete in 3 minutes.")
+            if openShellOnSuccess {
+                await NotificationDispatcher.shared.post(
+                    category: .masterDropped,
+                    host: alias,
+                    body: "Authentication timed out. Click Connect to retry."
+                )
+            }
         case .staleAfterHeal(let socket):
-            interactiveAuthStates[alias] = .failed("Stale socket at \(socket) couldn't be cleared automatically.")
+            interactiveAuthStates[alias] = .failed(
+                "Stale socket at \(socket) couldn't be cleared automatically. Try `ssh -O exit \(alias)` or remove the socket file manually."
+            )
         case .preflightFailed(let reason):
-            interactiveAuthStates[alias] = .failed("Master not configured: \(reason).")
+            interactiveAuthStates[alias] = .failed("Master configuration broken: \(reason). Open the editor.")
         }
     }
 
-    /// Human-readable rendering of `ControlPersistChoice` for chips and
-    /// notification bodies. Replaces the previous hardcoded "~8h".
+    private func markMasterReadyAndNotify(alias: String, openShell: (() -> Void)?) async {
+        interactiveAuthStates[alias] = .ready
+        notifiedAt[alias] = Date()
+        let body: String
+        if openShell != nil {
+            body = "Authentication complete. Opening shell…"
+        } else {
+            let host = (try? engine.loadRegistry())?.host(named: alias)
+            let persistLabel = host.map { Self.formatPersist($0.controlPersist) } ?? "the persist window"
+            body = "Connects will be instant for \(persistLabel)."
+        }
+        await NotificationDispatcher.shared.post(category: .masterReady, host: alias, body: body)
+        openShell?()
+        await refreshNow()
+    }
+
     private static func formatPersist(_ choice: ControlPersistChoice) -> String {
         switch choice {
         case .inherit:        return "the persist window"
@@ -719,6 +564,10 @@ final class AppCoordinator: ObservableObject {
     }
 
     func disconnectMaster(_ alias: String) {
+        cancelBootstrap(for: alias)
+        if case .authenticating = interactiveAuthStates[alias] {
+            interactiveAuthStates.removeValue(forKey: alias)
+        }
         Task {
             _ = try? await engine.stopMaster(alias)
             await refreshNow()
@@ -730,10 +579,6 @@ final class AppCoordinator: ObservableObject {
         NSPasteboard.general.setString("ssh \(alias)", forType: .string)
     }
 
-    /// Copy a `bastion doctor`-equivalent diagnostics report to the
-    /// clipboard. Mirrors Vigil's footer "copy diagnostics" affordance
-    /// so users can paste into bug reports / support tickets without
-    /// running the CLI.
     func copyDiagnostics() {
         let report = status
         var lines: [String] = []
@@ -757,17 +602,9 @@ final class AppCoordinator: ObservableObject {
                 lines.append("    last error: \(err.stderrTail.prefix(120))")
             }
         }
-        let payload = lines.joined(separator: "\n")
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(payload, forType: .string)
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         lastMessage = "Diagnostics copied to clipboard"
-    }
-
-    func openSSHConfig() {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-t", Paths.userSSHConfig.path]
-        try? proc.run()
     }
 
     func openManagedConfig() {
@@ -778,74 +615,43 @@ final class AppCoordinator: ObservableObject {
     }
 }
 
-// MARK: - Menu-bar-only preferences store
+// MARK: - Supporting menu-bar models
 
-/// Tiny derived view-model of the only things the MenuBarExtra `label:`
-/// closure needs to read. Equatable so we can guard re-publishes.
+/// Derived view-model of the only fields the status-item badge reads.
 struct MenuBarBadge: Equatable, Sendable {
     var anyMasterAlive: Bool
     var anyWarning: Bool
     static let empty = MenuBarBadge(anyMasterAlive: false, anyWarning: false)
 }
 
-/// Simple wrapper around UserDefaults + preferences.json for the menu
-/// app's per-process preferences. The CLI's PreferencesStore uses the
-/// same on-disk file; this class keeps a published copy in memory for
-/// SwiftUI.
+/// Observable wrapper around `BastionCore.PreferencesStore` for SwiftUI.
 @MainActor
 final class MenuBarPreferences: ObservableObject {
-    @Published var defaultTerminal: TerminalID? {
-        didSet { persist() }
-    }
-    /// Notify on master-state transitions in EITHER direction:
-    ///   alive → dead  (auth expired, re-auth needed)
-    ///   dead → alive  (master came up — either after manual re-auth
-    ///                  in the terminal, or recovery from a network blip)
-    /// Default true: the user gave us notification permission during
-    /// onboarding and the FIDO/SSO lifecycle is the main signal we
-    /// have to surface. The 60s per-alias debounce in
-    /// `detectAndNotifyTransitions` prevents duplicates when the
-    /// explicit connect/unlock paths fire their own richer notification.
-    @Published var notifyOnMasterDrop: Bool = true { didSet { persist() } }
-    @Published var notifyOnCertExpiry: Bool = false { didSet { persist() } }
-    @Published var notifyOnPersistExpiry: Bool = false { didSet { persist() } }
-    @Published var allowRemoteInfoFetch: Bool = false { didSet { persist() } }
+    private let store: PreferencesStore
 
-    private struct Payload: Codable {
-        var schemaVersion: Int
-        var defaultTerminal: TerminalID?
-        var notifyOnMasterDrop: Bool
-        var notifyOnCertExpiry: Bool
-        var notifyOnPersistExpiry: Bool
-        var allowRemoteInfoFetch: Bool
-    }
+    @Published var defaultTerminal: TerminalID? { didSet { persist() } }
+    @Published var notifyOnMasterDrop: Bool { didSet { persist() } }
+    @Published var notifyOnCertExpiry: Bool { didSet { persist() } }
+    @Published var notifyOnPersistExpiry: Bool { didSet { persist() } }
+    @Published var allowRemoteInfoFetch: Bool { didSet { persist() } }
 
-    init() {
-        if FileManager.default.fileExists(atPath: Paths.preferencesFile.path),
-           let data = try? Data(contentsOf: Paths.preferencesFile),
-           let payload = try? JSONDecoder().decode(Payload.self, from: data) {
-            self.defaultTerminal = payload.defaultTerminal
-            self.notifyOnMasterDrop = payload.notifyOnMasterDrop
-            self.notifyOnCertExpiry = payload.notifyOnCertExpiry
-            self.notifyOnPersistExpiry = payload.notifyOnPersistExpiry
-            self.allowRemoteInfoFetch = payload.allowRemoteInfoFetch
-        }
+    init(store: PreferencesStore = .shared) {
+        self.store = store
+        let loaded = store.load()
+        self.defaultTerminal = loaded.defaultTerminal
+        self.notifyOnMasterDrop = loaded.notifyOnMasterDrop
+        self.notifyOnCertExpiry = loaded.notifyOnCertExpiry
+        self.notifyOnPersistExpiry = loaded.notifyOnPersistExpiry
+        self.allowRemoteInfoFetch = loaded.allowRemoteInfoFetch
     }
 
     private func persist() {
-        try? Paths.ensureAppSupportDirectoryExists()
-        let payload = Payload(
-            schemaVersion: 1,
+        try? store.save(BastionPreferences(
             defaultTerminal: defaultTerminal,
             notifyOnMasterDrop: notifyOnMasterDrop,
             notifyOnCertExpiry: notifyOnCertExpiry,
             notifyOnPersistExpiry: notifyOnPersistExpiry,
             allowRemoteInfoFetch: allowRemoteInfoFetch
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(payload) {
-            try? data.write(to: Paths.preferencesFile, options: .atomic)
-        }
+        ))
     }
 }

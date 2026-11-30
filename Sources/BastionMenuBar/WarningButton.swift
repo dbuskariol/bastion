@@ -24,6 +24,7 @@ struct WarningButton: View {
                 .foregroundStyle(color)
         }
         .buttonStyle(.borderless)
+        .accessibilityLabel(title)
         .help(title)
         .popover(isPresented: $presenting, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 10) {
@@ -37,7 +38,7 @@ struct WarningButton: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Dismiss") { presenting = false }
-                        .keyboardShortcut(.escape)
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     if let primary {
                         Button(primary.label) {
@@ -45,7 +46,7 @@ struct WarningButton: View {
                             presenting = false
                         }
                         .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.return)
+                        .keyboardShortcut(.defaultAction)
                     }
                 }
                 .font(.caption)

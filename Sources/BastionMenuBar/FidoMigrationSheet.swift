@@ -40,7 +40,7 @@ struct FidoMigrationSheet: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 16)
                         Text(host.alias).font(.callout.monospaced())
-                        Text("(\(host.user.map { "\($0)@" } ?? "")\(host.hostname))")
+                        Text("(\(BastionCore.formatEndpoint(user: host.user, hostname: host.hostname, port: host.port)))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()

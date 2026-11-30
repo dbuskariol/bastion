@@ -34,6 +34,7 @@ struct HostRow: View {
                 Image(systemName: "terminal.fill")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Connect to \(host.alias)")
             .help("Connect")
             Button(action: { expanded.toggle() }) {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
@@ -41,6 +42,8 @@ struct HostRow: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(expanded ? "Collapse details for \(host.alias)" : "Expand details for \(host.alias)")
+            .help(expanded ? "Hide details" : "Show details")
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
@@ -48,9 +51,19 @@ struct HostRow: View {
     }
 
     private var subtitle: String {
-        let userPart = host.user.map { "\($0)@" } ?? ""
-        let portPart = host.port != 22 ? ":\(host.port)" : ""
-        return "\(userPart)\(host.hostname)\(portPart)"
+        BastionCore.formatEndpoint(user: host.user, hostname: host.hostname, port: host.port)
+    }
+
+    private var statusAccessibilityLabel: String {
+        switch host.controlMaster.status {
+        case .running where (host.controlMaster.attachedSessions ?? 0) > 0:
+            return "ControlMaster active with \(host.controlMaster.attachedSessions ?? 0) session(s)"
+        case .running:  return "ControlMaster running"
+        case .stale:    return "ControlMaster socket stale"
+        case .down:     return "ControlMaster idle"
+        case .disabled: return "ControlMaster disabled"
+        case .unknown:  return "ControlMaster status unknown"
+        }
     }
 
     @ViewBuilder
@@ -66,7 +79,9 @@ struct HostRow: View {
             case .unknown:    return .secondary
             }
         }()
-        Circle().fill(color)
+        Circle()
+            .fill(color)
+            .accessibilityLabel(statusAccessibilityLabel)
     }
 
     @ViewBuilder
@@ -136,14 +151,15 @@ struct HostRow: View {
 struct HostDetailCard: View {
     let host: HostSnapshot
     let onDisconnect: () -> Void
-    let onCopyCommand: () -> Void
     let onConnect: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
     let onUnlock: () -> Void
     let orphanCount: Int
     let onReapOrphans: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copiedField: String? = nil
+    @State private var copyResetTask: Task<Void, Never>? = nil
     @State private var confirmingDelete = false
 
     var body: some View {
@@ -172,7 +188,7 @@ struct HostDetailCard: View {
                     row(key: "Uptime", value: formatDuration(uptimeSeconds))
                 }
                 if let lastChecked = host.controlMaster.lastCheckedAt {
-                    row(key: "Checked", value: Self.timeFormatter.string(from: lastChecked))
+                    row(key: "Checked", value: lastChecked.formatted(date: .omitted, time: .shortened))
                 }
                 if let socketPath = host.controlMaster.controlPath {
                     copyableRow(key: "Socket", value: socketPath)
@@ -253,12 +269,17 @@ struct HostDetailCard: View {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Delete \(host.alias)")
                 .help("Delete this host")
             }
             .font(.caption)
         }
         .padding(8)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
         .confirmationDialog(
             "Delete \(host.alias)?",
             isPresented: $confirmingDelete,
@@ -284,38 +305,49 @@ struct HostDetailCard: View {
         }
     }
 
-    /// Tap-to-copy row. Industry-standard pattern: the trailing copy
-    /// icon (doc.on.doc) swaps to a green checkmark for ~1.2s on tap.
-    /// The value text stays put.
+    /// Tap-to-copy row using a native `Button` for keyboard and VoiceOver access.
     @ViewBuilder
     private func copyableRow(key: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(key).font(.caption).foregroundStyle(.secondary)
-                .frame(width: 70, alignment: .leading)
-            Text(value).font(.caption.monospaced())
-            Spacer()
-            Image(systemName: copiedField == key ? "checkmark" : "doc.on.doc")
-                .font(.caption2)
-                .foregroundStyle(copiedField == key ? Color.green : Color.secondary)
-                .frame(width: 12, height: 12)
-                .animation(.easeInOut(duration: 0.15), value: copiedField == key)
+        Button {
+            copy(key: key, value: value)
+        } label: {
+            HStack(alignment: .firstTextBaseline) {
+                Text(key).font(.caption).foregroundStyle(.secondary)
+                    .frame(width: 70, alignment: .leading)
+                Text(value).font(.caption.monospaced())
+                Spacer()
+                Image(systemName: copiedField == key ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(copiedField == key ? Color.green : Color.secondary)
+                    .frame(width: 12, height: 12)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: copiedField == key)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture { copy(key: key, value: value) }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Copy \(key): \(value)")
         .help("Click to copy")
     }
 
     private func copy(key: String, value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-        withAnimation(.easeInOut(duration: 0.15)) {
+        copyResetTask?.cancel()
+        if reduceMotion {
             copiedField = key
+        } else {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedField = key
+            }
         }
-        Task {
+        copyResetTask = Task {
             try? await Task.sleep(for: .milliseconds(1200))
-            await MainActor.run {
+            guard !Task.isCancelled else { return }
+            if reduceMotion {
+                if copiedField == key { copiedField = nil }
+            } else {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     if copiedField == key { copiedField = nil }
                 }
@@ -334,10 +366,4 @@ struct HostDetailCard: View {
         }
         return "\(seconds)s"
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.timeStyle = .short
-        return f
-    }()
 }
