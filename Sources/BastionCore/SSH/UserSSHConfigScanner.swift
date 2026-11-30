@@ -420,14 +420,15 @@ public struct UserSSHConfigScanner {
     }
 
     private func ensureSSHDirectoryExists() throws {
+        let dir = configFile.deletingLastPathComponent()
         do {
             try fileManager.createDirectory(
-                at: Paths.userSSHDirectory,
+                at: dir,
                 withIntermediateDirectories: true,
                 attributes: [FileAttributeKey.posixPermissions: 0o700]
             )
         } catch {
-            throw SSHConfigError.io("mkdir ~/.ssh: \(error.localizedDescription)")
+            throw SSHConfigError.io("mkdir \(dir.path): \(error.localizedDescription)")
         }
     }
 

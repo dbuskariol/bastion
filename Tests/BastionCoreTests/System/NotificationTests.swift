@@ -12,10 +12,11 @@ struct SSHCertExpiryParserTests {
                 Valid: from 2025-01-01T00:00:00 to 2026-01-01T00:00:00
                 Principals: dan
         """
-        let date = SSHCertExpiry.parseValidUntil(output)
+        let utc = TimeZone(identifier: "UTC")!
+        let date = SSHCertExpiry.parseValidUntil(output, timeZone: utc)
         #expect(date != nil)
         let calendar = Calendar(identifier: .gregorian)
-        let components = calendar.dateComponents(in: TimeZone(identifier: "UTC")!, from: date!)
+        let components = calendar.dateComponents(in: utc, from: date!)
         #expect(components.year == 2026)
         #expect(components.month == 1)
         #expect(components.day == 1)

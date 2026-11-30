@@ -85,7 +85,14 @@ public final class HostRegistryStore: @unchecked Sendable {
         defer { writeLock.unlock() }
 
         try validate(registry)
-        try Paths.ensureAppSupportDirectoryExists()
+        try fileManager.createDirectory(
+            at: storeFile.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try fileManager.createDirectory(
+            at: backupsDirectory,
+            withIntermediateDirectories: true
+        )
 
         // Rotate: current → .prev, plus take a timestamped backup.
         if fileManager.fileExists(atPath: storeFile.path) {

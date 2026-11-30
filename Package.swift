@@ -35,26 +35,7 @@ let package = Package(
         .testTarget(
             name: "BastionCoreTests",
             dependencies: ["BastionCore", "BastionIdentifiers"],
-            resources: [.copy("Fixtures")],
-            swiftSettings: [
-                // CLT-only environments ship swift-testing in
-                // /Library/Developer/CommandLineTools/Library/Developer/Frameworks/
-                // but SPM doesn't add it to the framework search path
-                // automatically. Without -F here, `import Testing` fails
-                // even though the framework is on disk.
-                .unsafeFlags([
-                    "-F", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
-                ])
-            ],
-            linkerSettings: [
-                .unsafeFlags([
-                    "-F", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", "/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
-                ])
-            ]
+            resources: [.copy("Fixtures")]
         )
     ]
 )

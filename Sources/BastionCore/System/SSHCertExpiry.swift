@@ -37,7 +37,7 @@ public struct SSHCertExpiry: Sendable {
 
     /// Extract the `to ` date from ssh-keygen's `Valid: from … to …` line.
     /// Returns nil for `forever` certs (we don't notify on those).
-    public static func parseValidUntil(_ output: String) -> Date? {
+    public static func parseValidUntil(_ output: String, timeZone: TimeZone = .current) -> Date? {
         // Line shape: "        Valid: from YYYY-MM-DDTHH:MM:SS to YYYY-MM-DDTHH:MM:SS"
         // Or:        "        Valid: forever"
         for line in output.split(separator: "\n") {
@@ -49,16 +49,17 @@ public struct SSHCertExpiry: Sendable {
                 let formatter = ISO8601DateFormatter()
                 formatter.formatOptions = [.withInternetDateTime]
                 return formatter.date(from: toPart)
-                    ?? Self.fallbackDateParse(String(toPart))
+                    ?? Self.fallbackDateParse(String(toPart), timeZone: timeZone)
             }
         }
         return nil
     }
 
-    private static func fallbackDateParse(_ raw: String) -> Date? {
+    private static func fallbackDateParse(_ raw: String, timeZone: TimeZone) -> Date? {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         return formatter.date(from: raw)
     }
