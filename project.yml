@@ -1,0 +1,125 @@
+name: Bastion
+
+options:
+  bundleIdPrefix: com.bastion
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.9.1
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+
+targets:
+  BastionIdentifiers:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Sources/BastionIdentifiers
+    settings:
+      base:
+        PRODUCT_NAME: BastionIdentifiers
+        SKIP_INSTALL: YES
+
+  BastionCore:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Sources/BastionCore
+    dependencies:
+      - target: BastionIdentifiers
+    settings:
+      base:
+        PRODUCT_NAME: BastionCore
+        SKIP_INSTALL: YES
+
+  BastionCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/bastion
+    dependencies:
+      - target: BastionIdentifiers
+      - target: BastionCore
+    settings:
+      base:
+        PRODUCT_NAME: bastion
+        SKIP_INSTALL: YES
+
+  Bastion:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/BastionMenuBar
+    dependencies:
+      - target: BastionIdentifiers
+      - target: BastionCore
+      - package: Sparkle
+      - target: BastionCLI
+        embed: true
+        codeSign: true
+        copy:
+          destination: resources
+    postBuildScripts:
+      - name: Generate and Install AppIcon
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          ICON_ICNS="$SRCROOT/App/AppIcon.icns"
+          ICON_SCRIPT="$SRCROOT/Scripts/make_app_icon.swift"
+          if [ ! -f "$ICON_ICNS" ] || [ "$ICON_SCRIPT" -nt "$ICON_ICNS" ]; then
+            (cd "$SRCROOT" && swift "$ICON_SCRIPT")
+          fi
+          mkdir -p "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          cp -f "$ICON_ICNS" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/AppIcon.icns"
+    settings:
+      base:
+        PRODUCT_NAME: Bastion
+        PRODUCT_BUNDLE_IDENTIFIER: com.bastion.app
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: App/Bastion.entitlements
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        COMBINE_HIDPI_IMAGES: YES
+
+  BastionCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/BastionCoreTests
+        excludes:
+          - "Fixtures/**"
+    dependencies:
+      - target: BastionCore
+      - target: BastionIdentifiers
+    settings:
+      base:
+        PRODUCT_NAME: BastionCoreTests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  Bastion:
+    build:
+      targets:
+        Bastion: all
+        BastionCLI: [build, test, analyze]
+        BastionCoreTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - BastionCoreTests
+    archive:
+      config: Release
