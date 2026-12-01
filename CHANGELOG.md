@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1](https://github.com/dbuskariol/bastion/compare/v0.1.0...v0.1.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **agent-probe:** match Secretive by bundle ID, not slash-bounded name ([9404ee0](https://github.com/dbuskariol/bastion/commit/9404ee034a8f0d502b60726d26cf8396b0257e1a))
+* **ci:** more Swift 5.10 strict-concurrency fixes ([b5660b7](https://github.com/dbuskariol/bastion/commit/b5660b7e8b90645c18aa528f1236764512322e7d))
+* **ci:** Sendable-capture pattern compatible with Swift 5.10 ([d26c873](https://github.com/dbuskariol/bastion/commit/d26c8737cc8354a2a4a3e874957d38153d202d48))
+* **core:** make store/scanner hermetic and remove obsolete CLT test flags ([b92f5a7](https://github.com/dbuskariol/bastion/commit/b92f5a7983746d3cdd3abeb986ced8d107629e28))
+* **import:** off-by-one skipped first flag in every command extractor ([ccf346d](https://github.com/dbuskariol/bastion/commit/ccf346ddbb442da00162b29e58d2390bc39afacc))
+* **scanner:** sentinel detection ignored writer's explanatory suffix ([c670350](https://github.com/dbuskariol/bastion/commit/c6703504d9d2340f6a70c10d7b4c9798d59e2f7c))
+
 ## [Unreleased]
 
 ## [0.1.0] — Initial release
