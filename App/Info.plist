@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.0.0-dev</string>
+    <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -30,6 +30,8 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Bastion uses Apple events to launch SSH sessions in Terminal.app and iTerm2.</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/dbuskariol/bastion/releases/latest/download/appcast.xml</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
     <key>SUScheduledCheckInterval</key>

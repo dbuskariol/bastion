@@ -74,12 +74,16 @@ Bastion reads and writes the user's SSH configuration and orchestrates `ssh`/`ss
 
 ## Build from source
 
+Requires Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`):
+
 ```sh
-make app
-open dist/Bastion.app
+make build   # Debug build for host arch
+make run     # Build and open the Debug Bastion.app
+make test    # Run unit tests (no signing required)
+make verify  # Tests + git diff --check + unsigned universal Release build
 ```
 
-CLI only:
+CLI only (via SwiftPM):
 
 ```sh
 swift build -c release
@@ -93,7 +97,7 @@ sudo make install     # symlinks → /usr/local/bin/bastion
 sudo make uninstall
 ```
 
-Release builds (Developer ID + hardened runtime + Sparkle keys) are maintainer-only. See [`RELEASING.md`](RELEASING.md).
+Release builds (Developer ID + hardened runtime + notarization + Sparkle 2 appcast) are automated via `dbuskariol/macos-release-kit` on version tags (`v*`). See [`RELEASING.md`](RELEASING.md).
 
 ## License
 

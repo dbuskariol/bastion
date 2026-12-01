@@ -38,24 +38,21 @@ Treat these as non-negotiable product invariants:
 - `Sources/BastionMenuBar`: AppKit status item/popover (`AppDelegate`), `AppCoordinator`, SwiftUI views, host editor, onboarding flow, and Sparkle updater wrapper.
 - `Tests/BastionCoreTests`: Swift Testing coverage for models, persistence, SSH config writer/scanner, import parsers, terminal launchers, and engine utilities.
 - `App`: `Info.plist` and Hardened Runtime entitlements.
-- `Makefile`: local dev app assembly (`make app`), CLI install, and maintainer-only release pipeline.
+- `project.yml`: XcodeGen specification generating `Bastion.xcodeproj` (app, embedded `bastion` CLI, Sparkle, and `BastionCoreTests`).
+- `Makefile`: standardized local dev interface (`make generate`, `make build`, `make test`, `make run`, `make verify`, `make clean`) plus CLI helpers (`install`, `uninstall`, `status`, `doctor`, `icon`).
+- `.github/workflows/`: thin callers to `dbuskariol/macos-release-kit` (`ci.yml`, `release.yml`, `release-please.yml`).
 
 ## Verification
 
 Run verification commands in proportion to the change and report exact results:
 
 ```sh
-swift build -c release
-swift build --build-tests
+make verify
 swift test --parallel
-make app
-./.build/release/bastion --version
-./.build/release/bastion --help
-git diff --check
 ```
 
 Tests must remain hermetic: persistence and SSH config tests operate on temporary directories and must never write to the user's real `~/.ssh` or `~/Library/Application Support/Bastion`.
 
 ## Release safety
 
-Do not tag, push, publish, notarize, rotate credentials, or invoke `make release` unless explicitly requested by the user. Never expose Developer ID identities, Sparkle private keys, App Store Connect credentials, or Keychain secrets in logs or commits.
+Do not tag, push, publish, notarize, or rotate credentials unless explicitly requested by the user. Releases are tag-driven via `.github/workflows/release.yml` (`dbuskariol/macos-release-kit`). Never expose Developer ID identities, Sparkle private keys, App Store Connect credentials, or Keychain secrets in logs or commits.
