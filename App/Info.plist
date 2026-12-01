@@ -32,6 +32,8 @@
     <string>Bastion uses Apple events to launch SSH sessions in Terminal.app and iTerm2.</string>
     <key>SUFeedURL</key>
     <string>https://github.com/dbuskariol/bastion/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>suF6z7bxWAC4AnriIBTAIRgZ91Z4rCwlcMBYIe0BVRA=</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
     <key>SUScheduledCheckInterval</key>
